@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>סופר עליות מתח</title>
+<style>
+:root{--bg:#14161a;--card:#1e2128;--ink:#f2f2ee;--mute:#9aa0aa;--acc:#ff6b2c;--ok:#3ad29f}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
+header{padding:14px 16px 6px}
+h1{margin:0;font-size:24px}
+.sub{color:var(--mute);font-size:14px;margin:2px 0 0}
+.bar{display:flex;flex-wrap:wrap;gap:8px;padding:10px 16px}
+button,label.btn{background:var(--card);color:var(--ink);border:1px solid #333845;border-radius:10px;padding:10px 14px;font-size:16px;min-height:44px;cursor:pointer}
+button.main{background:var(--acc);border-color:var(--acc);color:#111;font-weight:700}
+label.btn input{display:none}
+.grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px;padding:0 16px 16px}
+@media(max-width:700px){.grid{grid-template-columns:minmax(0,1fr)}}
+.stage{position:relative;background:#000;border-radius:14px;overflow:hidden;aspect-ratio:4/3;direction:ltr}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.mirror video,.mirror canvas{transform:scaleX(-1)}
+.msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:20px;color:var(--mute);direction:rtl}
+.side{display:flex;flex-direction:column;gap:12px}
+.card{background:var(--card);border-radius:14px;padding:14px}
+.big{display:flex;align-items:baseline;gap:12px}
+.reps{font-size:clamp(64px,14vw,110px);font-weight:800;line-height:1;color:var(--acc)}
+.status{font-size:18px;font-weight:600}
+.fb{min-height:24px;color:var(--ok)}
+.fb.warn{color:#ffb347}
+#avatar{width:100%;aspect-ratio:4/3;display:block;background:linear-gradient(#232733,#191b21);border-radius:14px}
+.sets{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.sets span{background:#2a2e38;border-radius:8px;padding:4px 10px}
+.meter{height:10px;background:#2a2e38;border-radius:6px;overflow:hidden;margin-top:8px}
+.meter i{display:block;height:100%;background:var(--acc);width:0}
+.tips{color:var(--mute);font-size:14px;padding:0 16px 24px}
+</style>
+</head>
+<body>
+<header>
+  <h1>סופר עליות מתח</h1>
+  <p class="sub">אב־טיפוס: המצלמה מזהה את הגוף, סופרת חזרות וסטים, ואווטאר מחקה את התנועה.</p>
+</header>
+<div class="bar">
+  <button class="main" id="cam">הפעלת מצלמה</button>
+  <button id="flip">החלפת מצלמה</button>
+  <label class="btn">העלאת סרטון<input type="file" id="file" accept="video/*"></label>
+  <button id="reset">איפוס</button>
+  <label class="btn" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="voice" checked style="display:inline">ספירה בקול</label>
+</div>
+<div class="grid">
+  <div class="stage" id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div class="msg" id="msg">טוען את מודל זיהוי הגוף...</div>
+  </div>
+  <div class="side">
+    <div class="card">
+      <div class="big"><div class="reps" id="reps">0</div><div><div class="status" id="status">ממתין</div><div id="setno" style="color:var(--mute)">סט 1</div></div></div>
+      <div class="meter"><i id="meter"></i></div>
+      <div class="fb" id="fb"></div>
+      <div class="sets" id="sets"></div>
+    </div>
+    <canvas id="avatar" width="480" height="360"></canvas>
+  </div>
+</div>
+<p class="tips">טיפים: העמידו את הטלפון 2–3 מטר מהמוט, כך שרואים את הידיים, הראש והגוף. חזרה נספרת כשהזרועות ישרות למטה והסנטר עולה מעל המוט. ירידה מהמוט ליותר מ-4 שניות מסיימת סט.</p>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+{
+const $=id=>document.getElementById(id);
+const video=$('video'),ov=$('overlay'),oc=ov.getContext('2d'),av=$('avatar'),ac=av.getContext('2d');
+let lm=null,facing='user',stream=null,lastVT=-1,sm=null;
+let state='off',reps=0,sets=[],lastHang=0,attemptMin=180,setEnd=0,fbTimer=0;
+
+const LINKS=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+
+function msg(t){$('msg').textContent=t;$('msg').style.display=t?'flex':'none'}
+function fb(t,warn){const e=$('fb');e.textContent=t;e.className='fb'+(warn?' warn':'');clearTimeout(fbTimer);fbTimer=setTimeout(()=>e.textContent='',2500)}
+function say(t){if(!$('voice').checked||!window.speechSynthesis)return;try{const u=new SpeechSynthesisUtterance(t);u.lang='he-IL';speechSynthesis.cancel();speechSynthesis.speak(u)}catch(e){}}
+function render(){
+  $('reps').textContent=reps;$('setno').textContent='סט '+(sets.length+1);
+  $('sets').innerHTML=sets.map((n,i)=>`<span>סט ${i+1}: ${n}</span>`).join('');
+}
+
+async function init(){
+  try{
+    const vision=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    lm=await PoseLandmarker.createFromOptions(vision,{
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",delegate:"GPU"},
+      runningMode:"VIDEO",numPoses:1});
+    msg('לחצו "הפעלת מצלמה" או העלו סרטון');
+  }catch(e){msg('לא הצלחתי לטעון את המודל. בדקו חיבור לאינטרנט. ('+e.message+')')}
+}
+
+async function startCam(){
+  try{
+    if(stream)stream.getTracks().forEach(t=>t.stop());
+    video.removeAttribute('src');
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
+    video.srcObject=stream;video.loop=false;await video.play();
+    $('stage').classList.toggle('mirror',facing==='user');
+    msg(lm?'':'טוען מודל...');
+  }catch(e){msg('אין גישה למצלמה. צריך לאשר הרשאה ולפתוח את הדף מכתובת https. ('+e.message+')')}
+}
+$('cam').onclick=startCam;
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';startCam()};
+$('file').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}
+  video.srcObject=null;video.src=URL.createObjectURL(f);video.loop=false;
+  $('stage').classList.remove('mirror');video.play();msg('');
+};
+$('reset').onclick=()=>{reps=0;sets=[];state='off';setEnd=0;sm=null;render();fb('אופס')};
+
+const ang=(a,b,c,W,H)=>{const x1=(a.x-b.x)*W,y1=(a.y-b.y)*H,x2=(c.x-b.x)*W,y2=(c.y-b.y)*H;const d=Math.hypot(x1,y1)*Math.hypot(x2,y2)||1;return Math.acos(Math.max(-1,Math.min(1,(x1*x2+y1*y2)/d)))*180/Math.PI};
+
+function process(L,now){
+  if(!sm)sm=L.map(p=>({...p}));
+  else sm=sm.map((p,i)=>({x:p.x*.5+L[i].x*.5,y:p.y*.5+L[i].y*.5,visibility:L[i].visibility}));
+  const P=sm,W=video.videoWidth,H=video.videoHeight,v=i=>P[i].visibility>.5;
+  const avgY=(a,b)=>v(a)&&v(b)?(P[a].y+P[b].y)/2:v(a)?P[a].y:v(b)?P[b].y:null;
+  const shY=avgY(11,12),wrY=avgY(15,16),mouthY=avgY(9,10)??(v(0)?P[0].y+.03:null);
+  const arms=[];
+  if(v(11)&&v(13)&&v(15))arms.push(ang(P[11],P[13],P[15],W,H));
+  if(v(12)&&v(14)&&v(16))arms.push(ang(P[12],P[14],P[16],W,H));
+  if(shY==null||wrY==null||!arms.length){$('status').textContent='לא רואה ידיים וכתפיים';return}
+  const elbow=arms.reduce((a,b)=>a+b)/arms.length;
+  const hanging=wrY<shY-.03;
+  const top=(mouthY!=null&&mouthY<wrY+.01)||elbow<65;
+  // progress meter: 180° = bottom, 60° = top
+  $('meter').style.width=Math.max(0,Math.min(100,(180-elbow)/120*100))+'%';
+
+  if(hanging){
+    lastHang=now;
+    if(state==='off'&&elbow>140){state='down';attemptMin=180;if(setEnd&&reps===0)fb('סט חדש!')}
+    if(state==='down'){
+      attemptMin=Math.min(attemptMin,elbow);
+      if(top){reps++;state='up';render();say(String(reps));fb('כל הכבוד!')}
+      else if(elbow>155&&attemptMin<120){fb('חצי חזרה: הסנטר צריך לעלות מעל המוט',true);attemptMin=180}
+    }else if(state==='up'&&elbow>150){state='down';attemptMin=180}
+    $('status').textContent=state==='up'?'למעלה!':'תלוי על המוט';
+  }else{
+    if(state!=='off'&&now-lastHang>1500)state='off';
+    if(reps>0&&now-lastHang>4000){sets.push(reps);reps=0;setEnd=now;render();say('סט '+sets.length+' הסתיים');fb('סט '+sets.length+' הסתיים')}
+    if(state==='off')$('status').textContent=setEnd?'מנוחה '+fmt(now-setEnd):'ממתין למוט';
+  }
+}
+const fmt=ms=>{const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
+
+function drawOverlay(P){
+  ov.width=video.videoWidth;ov.height=video.videoHeight;const W=ov.width,H=ov.height;
+  oc.clearRect(0,0,W,H);if(!P)return;
+  oc.lineWidth=Math.max(3,W/200);oc.strokeStyle='#ff6b2c';oc.fillStyle='#fff';
+  for(const[a,b]of LINKS){if(P[a].visibility>.5&&P[b].visibility>.5){oc.beginPath();oc.moveTo(P[a].x*W,P[a].y*H);oc.lineTo(P[b].x*W,P[b].y*H);oc.stroke()}}
+  for(const i of[0,11,12,13,14,15,16,23,24,25,26,27,28])if(P[i].visibility>.5){oc.beginPath();oc.arc(P[i].x*W,P[i].y*H,W/150,0,7);oc.fill()}
+}
+
+function drawAvatar(P){
+  const W=av.width,H=av.height;ac.clearRect(0,0,W,H);
+  if(!P){ac.fillStyle='#9aa0aa';ac.font='18px system-ui';ac.textAlign='center';ac.fillText('האווטאר יופיע כאן',W/2,H/2);return}
+  const mir=$('stage').classList.contains('mirror');
+  const vw=video.videoWidth||4,vh=video.videoHeight||3,s=Math.min(W/vw,H/vh),ox=(W-vw*s)/2,oy=(H-vh*s)/2;
+  const pt=i=>({x:ox+(mir?1-P[i].x:P[i].x)*vw*s,y:oy+P[i].y*vh*s});
+  const ok=i=>P[i].visibility>.4;
+  // bar
+  if(ok(15)&&ok(16)&&state!=='off'){const y=(pt(15).y+pt(16).y)/2;ac.strokeStyle='#c9ccd3';ac.lineWidth=8;ac.lineCap='round';ac.beginPath();ac.moveTo(W*.08,y);ac.lineTo(W*.92,y);ac.stroke()}
+  const shW=ok(11)&&ok(12)?Math.hypot(pt(11).x-pt(12).x,pt(11).y-pt(12).y):W*.12;
+  const limb=(a,b,w,c)=>{if(!ok(a)||!ok(b))return;ac.strokeStyle=c;ac.lineWidth=w;ac.lineCap='round';ac.beginPath();ac.moveTo(pt(a).x,pt(a).y);ac.lineTo(pt(b).x,pt(b).y);ac.stroke()};
+  const lw=Math.max(8,shW*.28);
+  // legs
+  limb(23,25,lw*1.2,'#2f6fd6');limb(25,27,lw,'#2f6fd6');limb(24,26,lw*1.2,'#3a7ae8');limb(26,28,lw,'#3a7ae8');
+  // torso
+  if(ok(11)&&ok(12)&&ok(23)&&ok(24)){ac.fillStyle='#ff6b2c';ac.beginPath();[11,12,24,23].forEach((i,k)=>{const p=pt(i);k?ac.lineTo(p.x,p.y):ac.moveTo(p.x,p.y)});ac.closePath();ac.fill();ac.strokeStyle='#ff6b2c';ac.lineWidth=lw*.8;ac.lineJoin='round';ac.stroke()}
+  // arms
+  const skin='#f1c7a1';limb(11,13,lw,'#ff6b2c');limb(13,15,lw*.85,skin);limb(12,14,lw,'#ff6b2c');limb(14,16,lw*.85,skin);
+  // head
+  if(ok(0)){const h=pt(0),r=shW*.38;ac.fillStyle=skin;ac.beginPath();ac.arc(h.x,h.y,r,0,7);ac.fill();ac.fillStyle='#2b2b2b';ac.beginPath();ac.arc(h.x,h.y-r*.25,r*1.02,Math.PI,0);ac.fill()}
+}
+
+function loop(){
+  if(lm&&video.readyState>=2&&video.currentTime!==lastVT){
+    lastVT=video.currentTime;const now=performance.now();
+    const r=lm.detectForVideo(video,now);
+    const L=r.landmarks&&r.landmarks[0];
+    if(L){process(L,now);drawOverlay(sm);drawAvatar(sm)}else{drawOverlay(null);drawAvatar(null);$('status').textContent='לא רואה אדם'}
+  }
+  requestAnimationFrame(loop);
+}
+render();drawAvatar(null);init();requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
